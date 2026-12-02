@@ -1,0 +1,164 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  End-to-end E-Commerce Data Lake Analytics Pipeline using Medallion Architecture
+  (Kinesis Data Streams, Data Firehose, S3 Bronze/Silver/Gold, Glue PySpark ETL, and Glue Catalog).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: ecommerce-datalake
+    Description: Prefix used for naming resources.
+
+Resources:
+  DataLakeBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-${AWS::AccountId}-${AWS::Region}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  OrdersKinesisStream:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      Name: !Sub "${ProjectName}-orders-stream"
+      ShardCount: 1
+      RetentionPeriodHours: 24
+
+  FirehoseDeliveryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: firehose.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: FirehoseKinesisAndS3Access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kinesis:DescribeStream
+                  - kinesis:GetShardIterator
+                  - kinesis:GetRecords
+                  - kinesis:ListShards
+                Resource: !GetAtt OrdersKinesisStream.Arn
+              - Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:GetBucketLocation
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                  - s3:PutObject
+                Resource:
+                  - !GetAtt DataLakeBucket.Arn
+                  - !Sub "${DataLakeBucket.Arn}/*"
+
+  OrdersFirehoseStream:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    DependsOn: FirehoseDeliveryRole
+    Properties:
+      DeliveryStreamName: !Sub "${ProjectName}-orders-firehose"
+      DeliveryStreamType: KinesisStreamAsSource
+      KinesisStreamSourceConfiguration:
+        KinesisStreamARN: !GetAtt OrdersKinesisStream.Arn
+        RoleARN: !GetAtt FirehoseDeliveryRole.Arn
+      ExtendedS3DestinationConfiguration:
+        BucketARN: !GetAtt DataLakeBucket.Arn
+        RoleARN: !GetAtt FirehoseDeliveryRole.Arn
+        Prefix: bronze/orders/
+        ErrorOutputPrefix: bronze/errors/
+        BufferingHints:
+          IntervalInSeconds: 60
+          SizeInMBs: 1
+        CompressionFormat: UNCOMPRESSED
+
+  GlueCatalogDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: ecommerce_datalake_db
+        Description: Medallion Data Lake catalog for e-commerce analytics.
+
+  GlueServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: GlueDataLakeS3Access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt DataLakeBucket.Arn
+                  - !Sub "${DataLakeBucket.Arn}/*"
+
+  MedallionETLJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub "${ProjectName}-medallion-etl"
+      Role: !GetAtt GlueServiceRole.Arn
+      GlueVersion: "4.0"
+      WorkerType: G.1X
+      NumberOfWorkers: 2
+      Command:
+        Name: glueetl
+        PythonVersion: "3"
+        ScriptLocation: !Sub "s3://${DataLakeBucket}/scripts/etl_medallion.py"
+      DefaultArguments:
+        "--BUCKET_NAME": !Ref DataLakeBucket
+        "--job-language": python
+        "--enable-continuous-cloudwatch-log": "true"
+        "--enable-metrics": "true"
+
+  DataLakeCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub "${ProjectName}-crawler"
+      Role: !GetAtt GlueServiceRole.Arn
+      DatabaseName: !Ref GlueCatalogDatabase
+      Targets:
+        S3Targets:
+          - Path: !Sub "s3://${DataLakeBucket}/silver/silver_orders/"
+          - Path: !Sub "s3://${DataLakeBucket}/gold/gold_daily_revenue/"
+          - Path: !Sub "s3://${DataLakeBucket}/gold/gold_city_performance/"
+
+Outputs:
+  DataLakeBucketName:
+    Description: S3 Bucket hosting Bronze, Silver, and Gold medallion layers
+    Value: !Ref DataLakeBucket
+  KinesisStreamName:
+    Description: Kinesis Data Stream for real-time order ingestion
+    Value: !Ref OrdersKinesisStream
+  GlueJobName:
+    Description: AWS Glue PySpark ETL job name
+    Value: !Ref MedallionETLJob
+  GlueDatabaseName:
+    Description: AWS Glue Data Catalog database for Athena and QuickSight
+    Value: !Ref GlueCatalogDatabase
